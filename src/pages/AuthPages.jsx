@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, ArrowUpRight, Check, CircleHelp, LockKeyhole, LogOut, RefreshCw, ShieldCheck, Users, X } from 'lucide-react'
-import { supabase } from '../lib/supabase'
+import { cacheAuthProfile, clearCachedAuthProfile, readCachedAuthProfile, supabase } from '../lib/supabase'
 import { useRouter } from '../lib/router'
 
-const localSignOut = () => supabase?.auth.signOut({ scope: 'local' })
+const localSignOut = async () => { const result=await supabase?.auth.signOut({ scope: 'local' });clearCachedAuthProfile();return result }
 const prettyDate = value => value ? new Date(value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'Never'
 
 function Frame({ eyebrow, title, children, footer }) {
@@ -24,14 +24,14 @@ export function UserLoginPage() {
     let active = true
     const recovery = new URLSearchParams(window.location.hash.slice(1)).get('type') === 'recovery'
     if (recovery) setMode('updatePassword')
-    const {data:{subscription}}=supabase.auth.onAuthStateChange(event=>{if(active&&event==='PASSWORD_RECOVERY')setMode('updatePassword')})
-    supabase.auth.getSession().then(({ data }) => { if (active && data.session && !recovery) navigate('/', { replace: true }) }).catch(() => {})
+    const {data:{subscription}}=supabase.auth.onAuthStateChange((event,session)=>{if(!active)return;if(session?.user)cacheAuthProfile(session.user);if(event==='PASSWORD_RECOVERY')setMode('updatePassword')})
+    supabase.auth.getSession().then(({ data }) => { if (active && ((data.session && !recovery)||(!navigator.onLine&&readCachedAuthProfile()))) navigate('/', { replace: true }) }).catch(() => {if(active&&!navigator.onLine&&readCachedAuthProfile())navigate('/',{replace:true})})
     return () => { active = false;subscription.unsubscribe() }
   }, [navigate])
 
   async function submit(event) {
     event.preventDefault()
-    if (!supabase) { setMessage('Cloud sign-in is not configured. You can continue using SettleUp offline.'); return }
+    if (!supabase) { setMessage('Cloud sign-in is not configured. Add your Supabase URL and publishable key to enable account access.'); return }
     setBusy(true); setMessage('')
     try {
       if (mode === 'forgot') {
@@ -39,25 +39,27 @@ export function UserLoginPage() {
         if (error) throw error
         setMessage('If an account exists for that email, a reset link is on its way.')
       } else if (mode === 'updatePassword') {
-        const { error } = await supabase.auth.updateUser({ password })
+        const { data, error } = await supabase.auth.updateUser({ password })
         if (error) throw error
+        cacheAuthProfile(data.user)
         navigate('/', { replace: true })
       } else if (mode === 'signup') {
         const { data, error } = await supabase.auth.signUp({ email, password })
         if (error) throw error
-        if (data.session) navigate('/', { replace: true })
+        if (data.session) { cacheAuthProfile(data.session.user);navigate('/', { replace: true }) }
         else setMessage('Check your email to confirm your account, then sign in.')
       } else {
-        const { error } = await supabase.auth.signInWithPassword({ email, password })
+        const { data, error } = await supabase.auth.signInWithPassword({ email, password })
         if (error) throw error
+        cacheAuthProfile(data.user)
         navigate('/', { replace: true })
       }
     } catch (error) { setMessage(error.message || 'Could not sign in. Please try again.') }
     finally { setBusy(false) }
   }
 
-  return <Frame eyebrow="SETTLEUP ACCOUNT" title={mode === 'signup' ? 'Create your account.' : mode === 'forgot' ? 'Reset your password.' : mode === 'updatePassword' ? 'Choose a new password.' : 'Welcome back.'} footer={<button className="portal-back" onClick={() => navigate('/')}><ArrowLeft size={14}/> Continue offline</button>}>
-    {!supabase ? <div className="portal-message">Cloud sign-in is unavailable on this build. Add your Supabase URL and publishable key to <code>.env.local</code>, or continue offline.</div> : <form className="portal-form" onSubmit={submit}>
+  return <Frame eyebrow="SETTLEUP ACCOUNT" title={mode === 'signup' ? 'Create your account.' : mode === 'forgot' ? 'Reset your password.' : mode === 'updatePassword' ? 'Choose a new password.' : 'Welcome back.'} footer={<span>LOCAL DATA REMAINS SAVED ON THIS DEVICE</span>}>
+    {!supabase ? <div className="portal-message">Cloud sign-in is unavailable on this build. Add your Supabase URL and publishable key to <code>.env.local</code> to enable account access.</div> : <form className="portal-form" onSubmit={submit}>
       <p className="portal-copy">Your ledger stays available on this device and syncs when you’re signed in.</p>
       {mode !== 'updatePassword' && <label>Email<input type="email" autoComplete="email" required value={email} onChange={e => setEmail(e.target.value)} placeholder="you@example.com"/></label>}
       {mode !== 'forgot' && <label>Password<input type="password" autoComplete={mode === 'signup' || mode === 'updatePassword' ? 'new-password' : 'current-password'} minLength="6" required value={password} onChange={e => setPassword(e.target.value)} placeholder="At least 6 characters"/></label>}
@@ -66,7 +68,6 @@ export function UserLoginPage() {
       <button className="portal-submit" disabled={busy}>{busy ? 'Please wait…' : mode === 'signup' ? 'Create account' : mode === 'forgot' ? 'Send reset link' : mode === 'updatePassword' ? 'Update password' : 'Sign in'} <ArrowUpRight size={15}/></button>
       {mode === 'signin' || mode === 'signup' ? <p className="portal-switch">{mode === 'signup' ? 'Already have an account?' : 'New to SettleUp?'} <button type="button" onClick={() => { setMode(mode === 'signup' ? 'signin' : 'signup'); setMessage('') }}>{mode === 'signup' ? 'Sign in' : 'Create an account'}</button></p> : <p className="portal-switch"><button type="button" onClick={() => { setMode('signin'); setMessage('') }}>Back to sign in</button></p>}
     </form>}
-    <button className="portal-back mobile-back" onClick={() => navigate('/')}>Use SettleUp without an account <ArrowLeft size={14}/></button>
   </Frame>
 }
 
@@ -83,6 +84,7 @@ export function AdminLoginPage() {
     const { data: profile, error } = await supabase.from('profiles').select('id, email, role').eq('id', user.id).maybeSingle()
     if (error) { await localSignOut(); setMessage('Could not verify the admin role. Access is blocked until the profile table and policies are configured.'); return false }
     if (profile?.role !== 'admin') { await localSignOut(); setMessage('Access denied. This account does not have admin access.'); return false }
+    cacheAuthProfile(user)
     navigate('/admin', { replace: true }); return true
   }, [navigate])
 
